@@ -32,3 +32,7 @@ Cargo.lock
 /service_account_key.json
 /scan_state.json
 /dist/
+/city-tax-*.md
+/config.toml
+**/__pycache__/
+*.pyc
