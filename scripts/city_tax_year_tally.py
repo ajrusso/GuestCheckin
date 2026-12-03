@@ -62,6 +62,10 @@ COL_CHECK_OUT = 3
 COL_SURNAME = 4
 COL_FIRST_NAME = 5
 COL_BIRTH_DATE = 6
+COL_DOCUMENT = 8  # Travel document number (fallback if header lookup fails)
+
+AUTH_HEADER_NEEDLE = "registered with authorit"  # "Authorities" / "Auth."
+DOCUMENT_HEADER_NEEDLE = "travel document number"
 
 
 @dataclass
@@ -81,19 +85,24 @@ class GuestStay:
     birth_date: date
     surname: str
     first_name: str
+    document_number: str = ""
 
 
 @dataclass
 class ListingTally:
     listing: Listing
     status: str  # kept | deleted | other
-    taxable_guests: int = 0  # guest rows with >= 1 taxable night in year
+    taxable_guests: int = 0  # post-dedupe stays with >= 1 taxable night in year
     taxable_guest_nights: int = 0
     tax_czk: int = 0
     guest_rows_scanned: int = 0
     stays_overlapping_year: int = 0
+    excluded_auth_false: int = 0  # Auth not True (FALSE / blank / other falsey)
+    dedupe_merges: int = 0  # overlapping same-guest rows collapsed
     skipped_rows: list[str] = field(default_factory=list)
     by_month: dict[int, int] = field(default_factory=dict)  # month -> taxable nights
+    auth_column_index: Optional[int] = None
+    auth_column_header: str = ""
 
 
 def parse_sheet_date(raw: str) -> date:
@@ -153,17 +162,95 @@ def taxable_nights_in_year(
 
 
 def is_taxable_guest_in_year(stay: GuestStay, year: int) -> bool:
-    """True when the guest row has at least one taxable night in year.
+    """True when the guest stay has at least one taxable night in year.
 
-    Taxable guests are sheet stay rows, not unique heads across years.
     Under-18-only stays in the year do not count.
     """
     nights, _ = taxable_nights_in_year(stay, year)
     return nights > 0
 
 
+def is_registered_with_auth(raw: str) -> bool:
+    """Only True/TRUE (optionally with a trailing note) counts as registered."""
+    text = (raw or "").strip().lower()
+    if not text:
+        return False
+    return text == "true" or text.startswith("true")
+
+
+def normalize_name(value: str) -> str:
+    return " ".join((value or "").strip().lower().split())
+
+
+def normalize_document(value: str) -> str:
+    text = (value or "").strip().upper()
+    if not text:
+        return ""
+    # Drop common placeholders so we fall back to name+DOB identity.
+    if text in {"-", "—", "N/A", "NA", "NONE", "NULL", "?", "UNKNOWN"}:
+        return ""
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def guest_identity_key(stay: GuestStay) -> str:
+    """Prefer passport/document number; else surname+first+DOB."""
+    doc = normalize_document(stay.document_number)
+    if doc:
+        return f"doc:{doc}"
+    return (
+        f"name:{normalize_name(stay.surname)}|"
+        f"{normalize_name(stay.first_name)}|{stay.birth_date.isoformat()}"
+    )
+
+
+def ranges_overlap(a_in: date, a_out: date, b_in: date, b_out: date) -> bool:
+    """Half-open [CI, CO) intervals intersect."""
+    return a_in < b_out and b_in < a_out
+
+
+def merge_overlapping_stays(stays: list[GuestStay]) -> tuple[list[GuestStay], int]:
+    """Collapse overlapping/identical stays for the same guest identity.
+
+    Returns (merged stays, merges) where merges is the number of rows absorbed
+    into another stay (input_count - output_count).
+    """
+    from collections import defaultdict
+
+    by_key: dict[str, list[GuestStay]] = defaultdict(list)
+    for stay in stays:
+        by_key[guest_identity_key(stay)].append(stay)
+
+    merged: list[GuestStay] = []
+    merges = 0
+    for group in by_key.values():
+        group.sort(key=lambda s: (s.check_in, s.check_out, s.row))
+        clusters: list[GuestStay] = []
+        for stay in group:
+            if clusters and ranges_overlap(
+                clusters[-1].check_in,
+                clusters[-1].check_out,
+                stay.check_in,
+                stay.check_out,
+            ):
+                last = clusters[-1]
+                clusters[-1] = GuestStay(
+                    row=min(last.row, stay.row),
+                    check_in=min(last.check_in, stay.check_in),
+                    check_out=max(last.check_out, stay.check_out),
+                    birth_date=last.birth_date,
+                    surname=last.surname,
+                    first_name=last.first_name,
+                    document_number=last.document_number or stay.document_number,
+                )
+                merges += 1
+            else:
+                clusters.append(stay)
+        merged.extend(clusters)
+    return merged, merges
+
+
 def apply_stay_to_tally(result: ListingTally, stay: GuestStay, year: int) -> None:
-    """Accumulate one parsed guest stay into a listing tally for year."""
+    """Accumulate one parsed (possibly merged) guest stay into a listing tally."""
     nights, by_month = taxable_nights_in_year(stay, year)
     year_nights = [
         n for n in iter_nights(stay.check_in, stay.check_out) if n.year == year
@@ -240,7 +327,15 @@ def cell(row: list, idx: int) -> str:
     return str(row[idx]).strip()
 
 
-def parse_guest_row(row_num: int, values: list) -> GuestStay:
+def find_header_index(headers: list, needle: str) -> Optional[int]:
+    needle_l = needle.lower()
+    for i, raw in enumerate(headers):
+        if needle_l in str(raw).strip().lower():
+            return i
+    return None
+
+
+def parse_guest_row(row_num: int, values: list, document_col: int = COL_DOCUMENT) -> GuestStay:
     return GuestStay(
         row=row_num,
         check_in=parse_sheet_date(cell(values, COL_CHECK_IN)),
@@ -248,6 +343,7 @@ def parse_guest_row(row_num: int, values: list) -> GuestStay:
         birth_date=parse_sheet_date(cell(values, COL_BIRTH_DATE)),
         surname=cell(values, COL_SURNAME),
         first_name=cell(values, COL_FIRST_NAME),
+        document_number=cell(values, document_col),
     )
 
 
@@ -269,19 +365,33 @@ def apply_checkout_fix(
         birth_date=stay.birth_date,
         surname=stay.surname,
         first_name=stay.first_name,
+        document_number=stay.document_number,
     )
+
+
+def fetch_sheet_header_and_rows(
+    sheets_api, listing: Listing
+) -> tuple[list[str], list[list]]:
+    """Fetch header row + data rows through column Z (includes Auth col M)."""
+    title = listing.sheet_name.replace("'", "''")
+    header_resp = (
+        sheets_api.values()
+        .get(spreadsheetId=listing.spreadsheet_id, range=f"'{title}'!A1:Z1")
+        .execute()
+    )
+    data_resp = (
+        sheets_api.values()
+        .get(spreadsheetId=listing.spreadsheet_id, range=f"'{title}'!A2:Z")
+        .execute()
+    )
+    headers = [str(h) for h in header_resp.get("values", [[]])[0]]
+    return headers, data_resp.get("values", [])
 
 
 def fetch_sheet_rows(sheets_api, listing: Listing) -> list[list]:
-    # Quote sheet title for names with spaces.
-    title = listing.sheet_name.replace("'", "''")
-    range_a1 = f"'{title}'!A2:L"
-    resp = (
-        sheets_api.values()
-        .get(spreadsheetId=listing.spreadsheet_id, range=range_a1)
-        .execute()
-    )
-    return resp.get("values", [])
+    """Backward-compatible data-only fetch (includes Auth column M)."""
+    _, rows = fetch_sheet_header_and_rows(sheets_api, listing)
+    return rows
 
 
 def tally_listing(
@@ -291,21 +401,41 @@ def tally_listing(
     checkout_fixes: Optional[dict[tuple[str, int], date]] = None,
 ) -> ListingTally:
     result = ListingTally(listing=listing, status=listing_status(listing.id))
-    raw_rows = fetch_sheet_rows(sheets_api, listing)
+    headers, raw_rows = fetch_sheet_header_and_rows(sheets_api, listing)
     result.guest_rows_scanned = len(raw_rows)
 
+    auth_col = find_header_index(headers, AUTH_HEADER_NEEDLE)
+    if auth_col is None:
+        raise ValueError(
+            f"Could not find 'Registered With Auth.' / Authorities column "
+            f"in header for listing {listing.id}"
+        )
+    result.auth_column_index = auth_col
+    result.auth_column_header = headers[auth_col].strip()
+
+    doc_col = find_header_index(headers, DOCUMENT_HEADER_NEEDLE)
+    if doc_col is None:
+        doc_col = COL_DOCUMENT
+
+    accepted: list[GuestStay] = []
     for offset, values in enumerate(raw_rows):
         row_num = offset + 2  # header is row 1
-        # Skip blank / partial rows
         if not any(str(c).strip() for c in values):
             continue
+        if not is_registered_with_auth(cell(values, auth_col)):
+            result.excluded_auth_false += 1
+            continue
         try:
-            stay = parse_guest_row(row_num, values)
+            stay = parse_guest_row(row_num, values, document_col=doc_col)
         except ValueError as e:
             result.skipped_rows.append(f"row {row_num}: {e}")
             continue
-
         stay = apply_checkout_fix(stay, listing.id, checkout_fixes)
+        accepted.append(stay)
+
+    merged, merges = merge_overlapping_stays(accepted)
+    result.dedupe_merges = merges
+    for stay in merged:
         apply_stay_to_tally(result, stay, year)
 
     result.tax_czk = result.taxable_guest_nights * TAX_RATE_CZK
@@ -363,9 +493,19 @@ def format_report(
         f"- **Year filter:** only nights whose date falls in calendar year {year}."
     )
     lines.append(
-        "- **Taxable guests:** count of guest rows (Sheet stays) with **at least "
-        "one taxable night** in the year. Not unique heads across years; "
-        "under-18-only stays do not count."
+        "- **Registered With Auth.:** only rows where column "
+        "**Registered With Authorities** is True/TRUE (notes after TRUE allowed). "
+        "FALSE, blank, and other falsey values are excluded."
+    )
+    lines.append(
+        "- **Deduplicate:** overlapping or identical stays for the same guest "
+        "(passport/document number if present, else surname+first+DOB) are merged "
+        "to the union of nights so calendar nights are not double-counted. "
+        "Non-overlapping stays of the same person still count separately."
+    )
+    lines.append(
+        "- **Taxable guests:** count of post-filter/post-dedupe stays with **at least "
+        "one taxable night** in the year. Under-18-only stays do not count."
     )
     lines.append(
         "- **Taxable guest-nights:** sum of taxable nights in the year. Stays that "
@@ -389,6 +529,40 @@ def format_report(
     lines.append(
         f"| **All** | | **{all_guests}** | **{all_nights}** | **{all_czk}** |"
     )
+    lines.append("")
+
+    all_auth = sum(t.excluded_auth_false for t in tallies)
+    all_merges = sum(t.dedupe_merges for t in tallies)
+    lines.append("## Auth exclusions and dedupe")
+    lines.append("")
+    auth_header = next(
+        (t.auth_column_header for t in tallies if t.auth_column_header),
+        "Registered With Authorities",
+    )
+    auth_idx = next(
+        (t.auth_column_index for t in tallies if t.auth_column_index is not None),
+        None,
+    )
+    auth_letter = (
+        chr(ord("A") + auth_idx)
+        if auth_idx is not None and auth_idx < 26
+        else str(auth_idx)
+    )
+    lines.append(
+        f"Auth column resolved from Sheet header: **{auth_header}** "
+        f"(column {auth_letter}, 0-based index {auth_idx})."
+    )
+    lines.append("")
+    lines.append(
+        "| IDUB | Name | Excluded Auth≠True | Dedupe merges |"
+    )
+    lines.append("| --- | --- | ---: | ---: |")
+    for t in sorted(tallies, key=lambda x: x.listing.id):
+        lines.append(
+            f"| `{t.listing.id}` | {t.listing.name} | "
+            f"{t.excluded_auth_false} | {t.dedupe_merges} |"
+        )
+    lines.append(f"| **All** | | **{all_auth}** | **{all_merges}** |")
     lines.append("")
 
     lines.append("## Monthly breakdown (taxable guest-nights)")
@@ -453,8 +627,9 @@ def format_report(
     for t in sorted(tallies, key=lambda x: x.listing.id):
         lines.append(
             f"- `{t.listing.id}` ({t.status}) — {t.listing.name} — {t.listing.address} "
-            f"— rows scanned {t.guest_rows_scanned}, stays in year "
-            f"{t.stays_overlapping_year}, skipped {len(t.skipped_rows)}"
+            f"— rows scanned {t.guest_rows_scanned}, Auth excluded "
+            f"{t.excluded_auth_false}, dedupe merges {t.dedupe_merges}, "
+            f"stays in year {t.stays_overlapping_year}, skipped {len(t.skipped_rows)}"
         )
     lines.append("")
     return "\n".join(lines)
