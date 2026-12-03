@@ -73,6 +73,7 @@ class GuestStay:
 class ListingTally:
     listing: Listing
     status: str  # kept | deleted | other
+    taxable_guests: int = 0  # guest rows with >= 1 taxable night in year
     taxable_guest_nights: int = 0
     tax_czk: int = 0
     guest_rows_scanned: int = 0
@@ -135,6 +136,32 @@ def taxable_nights_in_year(
         total += 1
         by_month[night.month] = by_month.get(night.month, 0) + 1
     return total, by_month
+
+
+def is_taxable_guest_in_year(stay: GuestStay, year: int) -> bool:
+    """True when the guest row has at least one taxable night in year.
+
+    Taxable guests are sheet stay rows, not unique heads across years.
+    Under-18-only stays in the year do not count.
+    """
+    nights, _ = taxable_nights_in_year(stay, year)
+    return nights > 0
+
+
+def apply_stay_to_tally(result: ListingTally, stay: GuestStay, year: int) -> None:
+    """Accumulate one parsed guest stay into a listing tally for year."""
+    nights, by_month = taxable_nights_in_year(stay, year)
+    year_nights = [
+        n for n in iter_nights(stay.check_in, stay.check_out) if n.year == year
+    ]
+    if not year_nights:
+        return
+    result.stays_overlapping_year += 1
+    if nights > 0:
+        result.taxable_guests += 1
+    result.taxable_guest_nights += nights
+    for month, count in by_month.items():
+        result.by_month[month] = result.by_month.get(month, 0) + count
 
 
 def resolve_config_path(explicit: Optional[Path]) -> Path:
@@ -238,44 +265,32 @@ def tally_listing(sheets_api, listing: Listing, year: int) -> ListingTally:
             result.skipped_rows.append(f"row {row_num}: {e}")
             continue
 
-        nights, by_month = taxable_nights_in_year(stay, year)
-        if nights == 0 and not any(
-            year == n.year for n in iter_nights(stay.check_in, stay.check_out)
-        ):
-            continue
-        # Count stay as overlapping year if any night in year (taxable or not)
-        year_nights = [
-            n
-            for n in iter_nights(stay.check_in, stay.check_out)
-            if n.year == year
-        ]
-        if not year_nights:
-            continue
-        result.stays_overlapping_year += 1
-        result.taxable_guest_nights += nights
-        for month, count in by_month.items():
-            result.by_month[month] = result.by_month.get(month, 0) + count
+        apply_stay_to_tally(result, stay, year)
 
     result.tax_czk = result.taxable_guest_nights * TAX_RATE_CZK
     return result
 
 
 def format_report(tallies: list[ListingTally], year: int, generated: datetime) -> str:
-    kept = [t for t in tallies if t.status == "kept"]
-    deleted = [t for t in tallies if t.status == "deleted"]
-    other = [t for t in tallies if t.status == "other"]
-
-    def section_total(items: list[ListingTally]) -> tuple[int, int]:
-        nights = sum(t.taxable_guest_nights for t in items)
-        return nights, nights * TAX_RATE_CZK
-
-    all_nights, all_czk = section_total(tallies)
-    kept_nights, kept_czk = section_total(kept)
+    all_guests = sum(t.taxable_guests for t in tallies)
+    all_nights = sum(t.taxable_guest_nights for t in tallies)
+    all_czk = all_nights * TAX_RATE_CZK
 
     lines: list[str] = []
     lines.append(f"# Magnolia city-tax year tally — {year}")
     lines.append("")
     lines.append(f"Generated: {generated.strftime('%Y-%m-%d %H:%M')} (America/Phoenix local machine time).")
+    lines.append("")
+    lines.append("## Grand total (all accommodations)")
+    lines.append("")
+    lines.append(
+        f"**{all_guests}** taxable guests · **{all_nights}** taxable guest-nights · "
+        f"**{all_czk}** Kč"
+    )
+    lines.append("")
+    lines.append("| Taxable guests | Taxable guest-nights | Tax (Kč) |")
+    lines.append("| ---: | ---: | ---: |")
+    lines.append(f"| **{all_guests}** | **{all_nights}** | **{all_czk}** |")
     lines.append("")
     lines.append("## Rules")
     lines.append("")
@@ -296,37 +311,32 @@ def format_report(tallies: list[ListingTally], year: int, generated: datetime) -
         f"- **Year filter:** only nights whose date falls in calendar year {year}."
     )
     lines.append(
-        "- **Metric:** taxable guest-nights (not unique heads). Stays that cross "
-        "year boundaries contribute only the nights inside the year."
+        "- **Taxable guests:** count of guest rows (Sheet stays) with **at least "
+        "one taxable night** in the year. Not unique heads across years; "
+        "under-18-only stays do not count."
+    )
+    lines.append(
+        "- **Taxable guest-nights:** sum of taxable nights in the year. Stays that "
+        "cross year boundaries contribute only the nights inside the year."
     )
     lines.append("")
     lines.append("## Per accommodation")
     lines.append("")
     lines.append(
-        "| Status | IDUB | Name | Taxable guest-nights | Tax (Kč) | Stays in year | Rows scanned | Skipped |"
+        "| IDUB | Name | Taxable guests | Taxable guest-nights | Tax (Kč) |"
     )
-    lines.append("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| --- | --- | ---: | ---: | ---: |")
 
     for t in sorted(tallies, key=lambda x: x.listing.id):
         lines.append(
-            f"| {t.status} | `{t.listing.id}` | {t.listing.name} | "
-            f"{t.taxable_guest_nights} | {t.tax_czk} | {t.stays_overlapping_year} | "
-            f"{t.guest_rows_scanned} | {len(t.skipped_rows)} |"
+            f"| `{t.listing.id}` | {t.listing.name} | "
+            f"{t.taxable_guests} | {t.taxable_guest_nights} | {t.tax_czk} |"
         )
 
     lines.append("")
-    lines.append("## Totals")
-    lines.append("")
-    lines.append(f"| Scope | Taxable guest-nights | Tax (Kč) |")
-    lines.append("| --- | ---: | ---: |")
-    lines.append(f"| Kept listings only | {kept_nights} | {kept_czk} |")
-    if deleted:
-        dn, dc = section_total(deleted)
-        lines.append(f"| Deleted listings (data still present) | {dn} | {dc} |")
-    if other:
-        on, oc = section_total(other)
-        lines.append(f"| Other listings | {on} | {oc} |")
-    lines.append(f"| **All accommodations in config** | **{all_nights}** | **{all_czk}** |")
+    lines.append(
+        f"| **All** | | **{all_guests}** | **{all_nights}** | **{all_czk}** |"
+    )
     lines.append("")
 
     lines.append("## Monthly breakdown (taxable guest-nights)")
@@ -338,9 +348,7 @@ def format_report(tallies: list[ListingTally], year: int, generated: datetime) -
         cells = "".join(f" {t.by_month.get(m, 0)} |" for m in range(1, 13))
         # IDUBs share a trailing facility code; first 6 digits distinguish listings.
         short = t.listing.id[:6] if len(t.listing.id) >= 6 else t.listing.id
-        lines.append(
-            f"| `{short}` ({t.status}) |{cells} {t.taxable_guest_nights} |"
-        )
+        lines.append(f"| `{short}` |{cells} {t.taxable_guest_nights} |")
     month_totals = {
         m: sum(t.by_month.get(m, 0) for t in tallies) for m in range(1, 13)
     }
@@ -367,9 +375,16 @@ def format_report(tallies: list[ListingTally], year: int, generated: datetime) -
 
     lines.append("## Listings reference")
     lines.append("")
+    lines.append(
+        "Kept/deleted labels below are historical Magnolia config notes only; "
+        "they are not used in the totals above."
+    )
+    lines.append("")
     for t in sorted(tallies, key=lambda x: x.listing.id):
         lines.append(
-            f"- `{t.listing.id}` ({t.status}) — {t.listing.name} — {t.listing.address}"
+            f"- `{t.listing.id}` ({t.status}) — {t.listing.name} — {t.listing.address} "
+            f"— rows scanned {t.guest_rows_scanned}, stays in year "
+            f"{t.stays_overlapping_year}, skipped {len(t.skipped_rows)}"
         )
     lines.append("")
     return "\n".join(lines)
