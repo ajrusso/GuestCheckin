@@ -42,6 +42,20 @@ DELETED_LISTING_IDS = {
     "100301778901",
 }
 
+# Known Tier A checkout year-slip typos (Sheet cells unchanged; applied in memory
+# when --fix-date-slips is set). Key: (listing_id, sheet_row) → corrected check-out.
+DATE_SLIP_CHECKOUT_FIXES: dict[tuple[str, int], date] = {
+    ("100201778901", 2538): date(2025, 6, 28),
+    ("100201778901", 1234): date(2025, 8, 16),
+    ("100501778901", 75): date(2025, 5, 4),
+    ("100101778901", 179): date(2025, 9, 6),
+    ("100201778901", 785): date(2025, 6, 3),
+    ("100201778901", 704): date(2025, 5, 12),
+    ("100301778901", 833): date(2026, 9, 20),
+    ("100401778901", 173): date(2026, 5, 31),
+    ("100201778901", 2859): date(2026, 8, 20),
+}
+
 # Sheet columns (1-based / 0-based index) — same mapping as Reservation scanner.
 COL_CHECK_IN = 2
 COL_CHECK_OUT = 3
@@ -237,6 +251,27 @@ def parse_guest_row(row_num: int, values: list) -> GuestStay:
     )
 
 
+def apply_checkout_fix(
+    stay: GuestStay,
+    listing_id: str,
+    fixes: Optional[dict[tuple[str, int], date]],
+) -> GuestStay:
+    """Return stay with in-memory checkout override when listed in fixes."""
+    if not fixes:
+        return stay
+    fixed = fixes.get((listing_id, stay.row))
+    if fixed is None or fixed == stay.check_out:
+        return stay
+    return GuestStay(
+        row=stay.row,
+        check_in=stay.check_in,
+        check_out=fixed,
+        birth_date=stay.birth_date,
+        surname=stay.surname,
+        first_name=stay.first_name,
+    )
+
+
 def fetch_sheet_rows(sheets_api, listing: Listing) -> list[list]:
     # Quote sheet title for names with spaces.
     title = listing.sheet_name.replace("'", "''")
@@ -249,7 +284,12 @@ def fetch_sheet_rows(sheets_api, listing: Listing) -> list[list]:
     return resp.get("values", [])
 
 
-def tally_listing(sheets_api, listing: Listing, year: int) -> ListingTally:
+def tally_listing(
+    sheets_api,
+    listing: Listing,
+    year: int,
+    checkout_fixes: Optional[dict[tuple[str, int], date]] = None,
+) -> ListingTally:
     result = ListingTally(listing=listing, status=listing_status(listing.id))
     raw_rows = fetch_sheet_rows(sheets_api, listing)
     result.guest_rows_scanned = len(raw_rows)
@@ -265,13 +305,19 @@ def tally_listing(sheets_api, listing: Listing, year: int) -> ListingTally:
             result.skipped_rows.append(f"row {row_num}: {e}")
             continue
 
+        stay = apply_checkout_fix(stay, listing.id, checkout_fixes)
         apply_stay_to_tally(result, stay, year)
 
     result.tax_czk = result.taxable_guest_nights * TAX_RATE_CZK
     return result
 
 
-def format_report(tallies: list[ListingTally], year: int, generated: datetime) -> str:
+def format_report(
+    tallies: list[ListingTally],
+    year: int,
+    generated: datetime,
+    checkout_fixes: Optional[dict[tuple[str, int], date]] = None,
+) -> str:
     all_guests = sum(t.taxable_guests for t in tallies)
     all_nights = sum(t.taxable_guest_nights for t in tallies)
     all_czk = all_nights * TAX_RATE_CZK
@@ -281,6 +327,12 @@ def format_report(tallies: list[ListingTally], year: int, generated: datetime) -
     lines.append("")
     lines.append(f"Generated: {generated.strftime('%Y-%m-%d %H:%M')} (America/Phoenix local machine time).")
     lines.append("")
+    if checkout_fixes:
+        lines.append(
+            "**Virtual date fixes applied in memory only** "
+            "(`--fix-date-slips`); Magnolia Sheet cells were **not** edited."
+        )
+        lines.append("")
     lines.append("## Grand total (all accommodations)")
     lines.append("")
     lines.append(
@@ -356,6 +408,24 @@ def format_report(tallies: list[ListingTally], year: int, generated: datetime) -
     lines.append(f"| **All** |{cells} **{all_nights}** |")
     lines.append("")
 
+    if checkout_fixes:
+        lines.append("## Virtual checkout year-slip fixes")
+        lines.append("")
+        lines.append(
+            "These Tier A checkout corrections were applied only while tallying. "
+            "Sheet values are unchanged."
+        )
+        lines.append("")
+        lines.append("| IDUB | Row | Corrected check-out |")
+        lines.append("| --- | ---: | --- |")
+        for (lid, row_num), co in sorted(
+            checkout_fixes.items(), key=lambda x: (x[0][0], x[0][1])
+        ):
+            lines.append(
+                f"| `{lid}` | {row_num} | {co.strftime('%d.%m.%Y')} |"
+            )
+        lines.append("")
+
     skip_notes = [(t.listing.id, t.skipped_rows) for t in tallies if t.skipped_rows]
     if skip_notes:
         lines.append("## Data notes")
@@ -399,15 +469,27 @@ def build_sheets_service(sa_path: Path):
     return build("sheets", "v4", credentials=creds, cache_discovery=False)
 
 
-def run(year: int, config: Optional[Path], output: Optional[Path], include_deleted: bool) -> str:
+def run(
+    year: int,
+    config: Optional[Path],
+    output: Optional[Path],
+    include_deleted: bool,
+    fix_date_slips: bool = False,
+) -> str:
     config_path = resolve_config_path(config)
     listings, sa_path = load_listings(config_path)
     if not include_deleted:
         listings = [L for L in listings if listing_status(L.id) != "deleted"]
 
+    checkout_fixes = DATE_SLIP_CHECKOUT_FIXES if fix_date_slips else None
     sheets = build_sheets_service(sa_path).spreadsheets()
-    tallies = [tally_listing(sheets, listing, year) for listing in listings]
-    report = format_report(tallies, year, datetime.now())
+    tallies = [
+        tally_listing(sheets, listing, year, checkout_fixes=checkout_fixes)
+        for listing in listings
+    ]
+    report = format_report(
+        tallies, year, datetime.now(), checkout_fixes=checkout_fixes
+    )
 
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -444,6 +526,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         action="store_true",
         help="Omit deleted IDUBs (100101, 100301) even if still in config.",
     )
+    parser.add_argument(
+        "--fix-date-slips",
+        action="store_true",
+        help=(
+            "Apply known Tier A checkout year-slip corrections in memory only "
+            "(does not edit Sheets)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     report = run(
@@ -451,6 +541,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         config=args.config,
         output=args.output,
         include_deleted=not args.exclude_deleted,
+        fix_date_slips=args.fix_date_slips,
     )
     print(report)
     return 0

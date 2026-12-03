@@ -9,6 +9,7 @@ from city_tax_year_tally import (
     ListingTally,
     TAX_RATE_CZK,
     age_on,
+    apply_checkout_fix,
     apply_stay_to_tally,
     format_report,
     is_taxable_guest_in_year,
@@ -160,6 +161,43 @@ class TaxableGuestTallyTests(unittest.TestCase):
         self.assertIn("| IDUB | Name | Taxable guests | Taxable guest-nights | Tax (Kč) |", report)
         # Status column removed from the main per-accommodation table.
         self.assertNotIn("| Status | IDUB |", report)
+
+    def test_apply_checkout_fix_overrides_in_memory(self):
+        stay = _stay(
+            check_in=date(2025, 8, 31),
+            check_out=date(2026, 9, 6),
+            birth_date=date(2003, 8, 9),
+            row=179,
+        )
+        fixed = apply_checkout_fix(
+            stay,
+            "100101778901",
+            {("100101778901", 179): date(2025, 9, 6)},
+        )
+        self.assertEqual(fixed.check_out, date(2025, 9, 6))
+        self.assertEqual(fixed.check_in, stay.check_in)
+        # Without a matching fix, stay is unchanged.
+        untouched = apply_checkout_fix(stay, "100101778901", {})
+        self.assertEqual(untouched.check_out, date(2026, 9, 6))
+        nights_fixed, _ = taxable_nights_in_year(fixed, 2026)
+        self.assertEqual(nights_fixed, 0)
+
+    def test_format_report_notes_virtual_fixes(self):
+        listing = _listing("100101778901")
+        tallies = [
+            ListingTally(
+                listing=listing,
+                status="deleted",
+                taxable_guests=1,
+                taxable_guest_nights=2,
+                tax_czk=100,
+            )
+        ]
+        fixes = {("100101778901", 179): date(2025, 9, 6)}
+        report = format_report(tallies, 2026, datetime(2026, 12, 2, 18, 0), fixes)
+        self.assertIn("Virtual date fixes applied in memory only", report)
+        self.assertIn("## Virtual checkout year-slip fixes", report)
+        self.assertIn("| `100101778901` | 179 | 06.09.2025 |", report)
 
 
 if __name__ == "__main__":
