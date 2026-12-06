@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::citizenship::normalize_citizenship_code;
+
 /// Payload matching CheckIn `POST /api/ubyport/submit-guests` guest schema.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -59,7 +61,8 @@ pub fn map_sheet_guest(
         birth_date: birth_date.trim().to_string(),
         check_in: check_in.trim().to_string(),
         check_out: check_out.trim().to_string(),
-        nationality: nationality.trim().to_uppercase(),
+        // Territory→metro remap (PCR Šindýlek appendix, Dec 2026); also uppercases.
+        nationality: normalize_citizenship_code(nationality),
         travel_document_number: travel_document_number.trim().to_string(),
         visa_number: if visa.is_empty() {
             None
@@ -104,6 +107,23 @@ mod tests {
         assert_eq!(json["nationality"], "SVK");
         assert_eq!(json["travelDocumentNumber"], "AB1234567");
         assert!(json.get("visaNumber").is_none());
+    }
+
+    #[test]
+    fn soap_maps_pri_sheet_value_to_usa() {
+        let g = map_sheet_guest(
+            "Pantoja",
+            "Joshua Steven",
+            "26.02.1991",
+            "18.10.2026",
+            "21.10.2026",
+            "PRI - PUERTO RICO",
+            "A95817918",
+            "",
+            "Vega Alta",
+            "10",
+        );
+        assert_eq!(g.nationality, "USA");
     }
 
     #[test]

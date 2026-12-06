@@ -4,6 +4,7 @@ use std::fmt;
 use chrono::{Datelike, NaiveDate, Utc};
 use log::warn;
 
+use guest_checkin::citizenship::normalize_citizenship_code;
 use guest_checkin::transliteration::{is_valid_unl_name, sanitize_address, sanitize_doc_number, sanitize_name};
 
 #[derive(Clone, Debug)]
@@ -58,7 +59,8 @@ impl Guest {
             surname,
             first_name,
             birth_date,
-            country_of_citizenship,
+            // PCR territory→metro (Šindýlek appendix, Dec 2026) before UNL/SOAP.
+            country_of_citizenship: normalize_citizenship_code(&country_of_citizenship),
             travel_doc_number,
             visa_number,
             address_abroad,
