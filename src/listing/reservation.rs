@@ -162,7 +162,14 @@ impl Reservation {
                                 5  => guest_hash.insert("surname".to_string(), val.to_string().trim_matches('"').to_string()),
                                 6  => guest_hash.insert("first_name".to_string(), val.to_string().trim_matches('"').to_string()),
                                 7  => guest_hash.insert("birth_date".to_string(), val.to_string().trim_matches('"').to_string()),
-                                8  => guest_hash.insert("country_of_citizenship".to_string(), val.to_string().trim_matches('"')[0..3].to_string()),
+                                // Truncate Sheet "CODE - NAME" and remap PCR territories
+                                // (Šindýlek appendix, Dec 2026) before UNL/SOAP export.
+                                8  => guest_hash.insert(
+                                    "country_of_citizenship".to_string(),
+                                    guest_checkin::citizenship::normalize_citizenship_code(
+                                        &val.to_string(),
+                                    ),
+                                ),
                                 9  => guest_hash.insert("travel_doc_number".to_string(), val.to_string().trim_matches('"').to_string()),
                                 10 => guest_hash.insert("visa_number".to_string(), val.to_string().trim_matches('"').to_string()),
                                 11 => guest_hash.insert("address_abroad".to_string(), val.to_string().trim_matches('"').to_string()),
