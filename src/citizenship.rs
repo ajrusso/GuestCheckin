@@ -114,4 +114,19 @@ mod tests {
     fn lowercase_territory_maps() {
         assert_eq!(normalize_citizenship_code("pri - puerto rico"), "USA");
     }
+
+    #[test]
+    fn every_territory_in_table_maps_to_its_metro() {
+        assert!(
+            !TERRITORY_TO_METRO.is_empty(),
+            "territory map must not be empty"
+        );
+        for (territory, metro) in TERRITORY_TO_METRO.entries() {
+            assert_eq!(
+                normalize_citizenship_code(territory),
+                *metro,
+                "{territory} should remap to {metro}"
+            );
+        }
+    }
 }
