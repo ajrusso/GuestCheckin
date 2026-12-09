@@ -5,6 +5,7 @@ use chrono::{Datelike, NaiveDate, Utc};
 use log::warn;
 
 use guest_checkin::citizenship::normalize_citizenship_code;
+use guest_checkin::travel_doc_policy::classify_travel_doc;
 use guest_checkin::transliteration::{is_valid_unl_name, sanitize_address, sanitize_doc_number, sanitize_name};
 
 #[derive(Clone, Debug)]
@@ -255,9 +256,15 @@ impl Guest {
 
     fn check_format_travel_doc_number(&self) -> Result<(), GuestError> {
         let doc = sanitize_doc_number(&self.travel_doc_number);
+        // Placeholder / fake-doc gates before length (so short list hits like XXXXX
+        // surface as Blocked, not a generic length error).
+        let verdict = classify_travel_doc(&doc);
+        if let Some(field) = verdict.error_field() {
+            return Err(GuestError::InvalidInput(String::from(field)));
+        }
         match doc.chars().count() {
             6..=30 => Ok(()),
-            _ => return Err(GuestError::InvalidInput(String::from("travel doc number"))),
+            _ => Err(GuestError::InvalidInput(String::from("travel doc number"))),
         }
     }
 
@@ -274,5 +281,75 @@ impl Guest {
             2 => Ok(()),
             _ => return Err(GuestError::InvalidInput(String::from("purpose of stay"))),
         } 
+    }
+}
+
+#[cfg(test)]
+mod travel_doc_policy_wiring_tests {
+    use super::*;
+
+    fn sample_guest(travel_doc: &str) -> Guest {
+        Guest::new(
+            &String::from("835"),
+            String::from("12/2/2026 1:00:00"),
+            String::from("10"),
+            String::from("21.09.2026"),
+            String::from("24.09.2026"),
+            String::from("Reznicek"),
+            String::from("Vilem"),
+            String::from("01.08.1972"),
+            String::from("SVK - SLOVAKIA"),
+            travel_doc.to_string(),
+            String::new(),
+            String::from("Bratislava"),
+            String::from("Vilem Reznicek"),
+        )
+    }
+
+    #[test]
+    fn all_zeros_surfaces_blocked_checkin_issue() {
+        let guest = sample_guest("0000000000");
+        let errors = guest.get_data_errors();
+        assert!(
+            errors.contains("blocked: all zeros"),
+            "expected blocked label, got: {errors}"
+        );
+    }
+
+    #[test]
+    fn mostly_zeros_surfaces_suspicious_checkin_issue() {
+        let guest = sample_guest("0000000012");
+        let errors = guest.get_data_errors();
+        assert!(
+            errors.contains("suspicious: mostly zeros"),
+            "expected suspicious label, got: {errors}"
+        );
+    }
+
+    #[test]
+    fn short_blocked_list_hit_not_generic_length_error() {
+        let guest = sample_guest("XXXXX");
+        let errors = guest.get_data_errors();
+        assert!(
+            errors.contains("blocked: placeholder list"),
+            "expected blocked list label before length, got: {errors}"
+        );
+        // Bare length failure would be exactly "travel doc number" with no reason tag.
+        assert!(
+            !errors
+                .split(", ")
+                .any(|part| part.trim() == "travel doc number"),
+            "expected policy label, not bare length error: {errors}"
+        );
+    }
+
+    #[test]
+    fn normal_passport_has_no_travel_doc_error() {
+        let guest = sample_guest("A82933946");
+        let errors = guest.get_data_errors();
+        assert!(
+            !errors.to_lowercase().contains("travel doc"),
+            "unexpected travel-doc error: {errors}"
+        );
     }
 }
