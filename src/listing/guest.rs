@@ -255,13 +255,12 @@ impl Guest {
     }
 
     fn check_format_travel_doc_number(&self) -> Result<(), GuestError> {
-        let doc = sanitize_doc_number(&self.travel_doc_number);
-        // Placeholder / fake-doc gates before length (so short list hits like XXXXX
-        // surface as Blocked, not a generic length error).
-        let verdict = classify_travel_doc(&doc);
+        // Classify on raw (trim-only inside) so spaces/dashes fail charset first.
+        let verdict = classify_travel_doc(&self.travel_doc_number);
         if let Some(field) = verdict.error_field() {
             return Err(GuestError::InvalidInput(String::from(field)));
         }
+        let doc = self.travel_doc_number.trim();
         match doc.chars().count() {
             6..=30 => Ok(()),
             _ => Err(GuestError::InvalidInput(String::from("travel doc number"))),
@@ -350,6 +349,26 @@ mod travel_doc_policy_wiring_tests {
         assert!(
             !errors.to_lowercase().contains("travel doc"),
             "unexpected travel-doc error: {errors}"
+        );
+    }
+
+    #[test]
+    fn non_alphanumeric_surfaces_blocked_checkin_issue() {
+        let guest = sample_guest("AB-1234567");
+        let errors = guest.get_data_errors();
+        assert!(
+            errors.contains("blocked: non-alphanumeric"),
+            "expected non-alphanumeric label, got: {errors}"
+        );
+    }
+
+    #[test]
+    fn all_same_letter_surfaces_blocked_checkin_issue() {
+        let guest = sample_guest("AAAAAA");
+        let errors = guest.get_data_errors();
+        assert!(
+            errors.contains("blocked: all same character"),
+            "expected all-same label, got: {errors}"
         );
     }
 }
