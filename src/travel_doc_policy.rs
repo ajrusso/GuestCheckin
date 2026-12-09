@@ -223,4 +223,42 @@ mod tests {
         assert!(blocked.is_reject());
         assert!(suspicious.is_reject());
     }
+
+    #[test]
+    fn below_mostly_zero_threshold_is_ok() {
+        // 7/10 zeros = 70% < 80%, and no run of 6+ zeros (max run 5).
+        assert_eq!(classify_travel_doc("0000010012"), TravelDocVerdict::Ok);
+    }
+
+    #[test]
+    fn short_same_digit_run_is_ok() {
+        assert_eq!(classify_travel_doc("A33333B9"), TravelDocVerdict::Ok); // run of 5
+    }
+
+    #[test]
+    fn empty_after_sanitize_is_ok_here() {
+        // Length rejection stays in Guest validation.
+        assert_eq!(classify_travel_doc(""), TravelDocVerdict::Ok);
+        assert_eq!(classify_travel_doc("   "), TravelDocVerdict::Ok);
+    }
+
+    #[test]
+    fn blocked_and_suspicious_lists_are_case_insensitive() {
+        assert_eq!(
+            classify_travel_doc("xxxxx"),
+            TravelDocVerdict::Blocked("blocked_list")
+        );
+        assert_eq!(
+            classify_travel_doc("Null"),
+            TravelDocVerdict::Blocked("blocked_list")
+        );
+        assert_eq!(
+            classify_travel_doc("0123456789"),
+            TravelDocVerdict::Blocked("blocked_list")
+        );
+        assert_eq!(
+            classify_travel_doc("2222222222"),
+            TravelDocVerdict::Suspicious("suspicious_list")
+        );
+    }
 }

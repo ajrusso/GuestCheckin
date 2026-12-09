@@ -2,7 +2,7 @@
 
 Rust CLI that scans Google Sheets for unregistered guests.
 
-**Docs:** [docs/README.md](./docs/README.md) — [configuration](./docs/configuration.md) · [smoke testing](./docs/smoke-testing.md)
+**Docs:** [docs/README.md](./docs/README.md) — [configuration](./docs/configuration.md) · [smoke testing](./docs/smoke-testing.md) · [travel-doc policy](./docs/travel-doc-policy.md)
 
 **Modes**
 
