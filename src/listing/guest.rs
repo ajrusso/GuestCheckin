@@ -5,6 +5,7 @@ use chrono::{Datelike, NaiveDate, Utc};
 use log::warn;
 
 use guest_checkin::citizenship::normalize_citizenship_code;
+use guest_checkin::travel_doc_policy::classify_travel_doc;
 use guest_checkin::transliteration::{is_valid_unl_name, sanitize_address, sanitize_doc_number, sanitize_name};
 
 #[derive(Clone, Debug)]
@@ -255,9 +256,15 @@ impl Guest {
 
     fn check_format_travel_doc_number(&self) -> Result<(), GuestError> {
         let doc = sanitize_doc_number(&self.travel_doc_number);
+        // Placeholder / fake-doc gates before length (so short list hits like XXXXX
+        // surface as Blocked, not a generic length error).
+        let verdict = classify_travel_doc(&doc);
+        if let Some(field) = verdict.error_field() {
+            return Err(GuestError::InvalidInput(String::from(field)));
+        }
         match doc.chars().count() {
             6..=30 => Ok(()),
-            _ => return Err(GuestError::InvalidInput(String::from("travel doc number"))),
+            _ => Err(GuestError::InvalidInput(String::from("travel doc number"))),
         }
     }
 
